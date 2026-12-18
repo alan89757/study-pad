@@ -1,0 +1,337 @@
+import { useState } from 'react';
+import { Pressable, StyleSheet, Switch, Text, TextInput, View, useWindowDimensions } from 'react-native';
+
+import { formatPercent, subjectLabel } from '../logic';
+import { useLearning } from '../store';
+import { colors, toneMap } from '../theme';
+import type { PlanTask } from '../types';
+import {
+  Card,
+  Icon,
+  IconBubble,
+  Page,
+  Pill,
+  PrimaryButton,
+  SectionTitle,
+  SecondaryButton,
+  type IconName,
+} from '../ui';
+
+function talkPrompt(tasks: PlanTask[], progress: Record<string, boolean> | undefined) {
+  const done = tasks.filter((task) => progress?.[task.key]);
+  if (done.some((task) => task.skill === 'reading')) return '今天读课文时，哪一处画面让你印象最深？';
+  if (done.some((task) => task.skill === 'listening')) {
+    return '今天听的英语里，你记住了哪个场所？能用 This is... 说一句吗？';
+  }
+  if (done.some((task) => task.skill === 'speaking')) return '今天能不能当小老师，教我说一句英语？';
+  if (done.some((task) => task.skill === 'writing')) return '今天写的推荐理由，你最想推荐哪一个？';
+  if (done.some((task) => task.skill === 'review')) return '今天哪道错题现在弄明白了？';
+  return '今天最想夸自己什么？';
+}
+
+export function ParentScreen() {
+  const {
+    state,
+    today,
+    todayTasks,
+    stats,
+    badges,
+    setAutoCollect,
+    setTtsSlow,
+    addReward,
+    removeReward,
+    redeemReward,
+  } = useLearning();
+  const { width } = useWindowDimensions();
+  const threeCol = width >= 760;
+  const [rewardName, setRewardName] = useState('');
+  const [rewardCost, setRewardCost] = useState('');
+
+  const doneCount = todayTasks.filter((task) => state.progress[today]?.[task.key]).length;
+  const progress = state.progress[today];
+  const allDone = todayTasks.length > 0 && doneCount >= todayTasks.length;
+  const prompt = talkPrompt(todayTasks, progress);
+  const points = state.points;
+
+  const submitReward = () => {
+    const cost = Number.parseInt(rewardCost, 10);
+    if (!rewardName.trim() || !Number.isFinite(cost) || cost < 1) return;
+    addReward(rewardName, cost);
+    setRewardName('');
+    setRewardCost('');
+  };
+
+  return (
+    <Page withTabBar>
+      <Text style={styles.pageTitle}>家长看板</Text>
+      <Text style={styles.pageSub}>每天 5 分钟：看完成、听孩子说一句、夸一个具体进步。</Text>
+
+      <SectionTitle title="今日验收" caption={`${today} · 完成 ${doneCount}/${todayTasks.length}`} />
+      <Card>
+        <View style={{ gap: 2 }}>
+          {todayTasks.map((task) => {
+            const done = Boolean(progress?.[task.key]);
+            return (
+              <View key={task.key} style={styles.taskLine}>
+                <Icon
+                  name={done ? 'checkmark-circle' : 'ellipse-outline'}
+                  size={19}
+                  color={done ? colors.green : colors.muted}
+                />
+                <Text style={[styles.taskLineText, done && { color: colors.ink }]}>{task.title}</Text>
+                {done ? <Text style={styles.taskDone}>已完成</Text> : null}
+              </View>
+            );
+          })}
+        </View>
+
+        <View style={styles.softDivider} />
+
+        <View style={styles.askBox}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+            <Icon name="chatbubble-ellipses-outline" size={18} color={colors.orange} />
+            <Text style={styles.askLabel}>今天可以问孩子</Text>
+          </View>
+          <Text style={styles.askText}>{prompt}</Text>
+        </View>
+
+        <View style={{ flexDirection: 'row', gap: 10, marginTop: 12 }}>
+          <View style={styles.verifyStep}>
+            <Text style={styles.verifyNum}>1</Text>
+            <Text style={styles.verifyText}>看：{allDone ? '今天全部完成' : '还差几项'}</Text>
+          </View>
+          <View style={styles.verifyStep}>
+            <Text style={styles.verifyNum}>2</Text>
+            <Text style={styles.verifyText}>听：让孩子讲一题</Text>
+          </View>
+          <View style={styles.verifyStep}>
+            <Text style={styles.verifyNum}>3</Text>
+            <Text style={styles.verifyText}>夸：一个具体进步</Text>
+          </View>
+        </View>
+      </Card>
+
+      <SectionTitle title="本周学习" caption="看趋势，不盯每一道题" />
+      <Card>
+        <View style={styles.statGrid}>
+          <View style={styles.statTile}>
+            <Text style={styles.statValue}>{stats.daysStudied}</Text>
+            <Text style={styles.statLabel}>学习天数</Text>
+          </View>
+          <View style={styles.statTile}>
+            <Text style={styles.statValue}>{stats.tasksDone}</Text>
+            <Text style={styles.statLabel}>完成任务</Text>
+          </View>
+          <View style={styles.statTile}>
+            <Text style={[styles.statValue, { color: colors.orange }]}>
+              {stats.readingAccuracy === null ? '—' : formatPercent(stats.readingAccuracy)}
+            </Text>
+            <Text style={styles.statLabel}>阅读正确率</Text>
+          </View>
+          <View style={styles.statTile}>
+            <Text style={[styles.statValue, { color: colors.blue }]}>
+              {stats.listeningAccuracy === null ? '—' : formatPercent(stats.listeningAccuracy)}
+            </Text>
+            <Text style={styles.statLabel}>听力正确率</Text>
+          </View>
+        </View>
+        <View style={styles.softDivider} />
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <Pill label={`本周小测 ${stats.quizAccuracy === null ? '—' : formatPercent(stats.quizAccuracy)}`} tone="yellow" />
+          <Pill label={`错题掌握 ${stats.errorsMastered}/${stats.errorsTotal}`} tone="green" />
+          <Pill label={`连续 ${stats.streak} 天`} tone="orange" icon="flame" />
+        </View>
+      </Card>
+
+      <SectionTitle title="小成就" caption="不排名，只和自己比" />
+      <View style={styles.badgeGrid}>
+        {badges.map((badge) => (
+          <View
+            key={badge.id}
+            style={[
+              styles.badgeCard,
+              { width: threeCol ? '31.5%' : '48.5%' },
+              !badge.earned && styles.badgeLocked,
+            ]}
+          >
+            <IconBubble name={badge.icon as IconName} tone={badge.earned ? 'yellow' : 'neutral'} size={40} />
+            <Text style={[styles.badgeLabel, !badge.earned && { color: colors.muted }]}>{badge.label}</Text>
+            <Text style={styles.badgeHint}>{badge.earned ? '已获得' : badge.hint}</Text>
+          </View>
+        ))}
+      </View>
+
+      <SectionTitle title="奖励约定" caption="积分只奖完成和改错，不奖分数高低" />
+      <Card>
+        <View style={styles.pointsRow}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <IconBubble name="star" tone="yellow" size={40} />
+            <View>
+              <Text style={styles.pointsLabel}>当前积分</Text>
+              <Text style={styles.pointsValue}>{points} 分</Text>
+            </View>
+          </View>
+          <Text style={styles.pointsHint}>和家长一起约定奖励</Text>
+        </View>
+
+        <View style={{ gap: 8, marginTop: 12 }}>
+          {state.rewards.map((reward) => {
+            const canRedeem = points >= reward.cost;
+            return (
+              <View key={reward.id} style={styles.rewardRow}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.rewardName}>{reward.name}</Text>
+                  <Text style={styles.rewardCost}>{reward.cost} 分</Text>
+                </View>
+                {canRedeem ? (
+                  <SecondaryButton
+                    label="兑换"
+                    icon="gift-outline"
+                    compact
+                    onPress={() => redeemReward(reward)}
+                  />
+                ) : (
+                  <Text style={styles.rewardLocked}>还差 {reward.cost - points} 分</Text>
+                )}
+                {reward.custom ? (
+                  <Pressable
+                    onPress={() => removeReward(reward.id)}
+                    accessibilityLabel="删除这个奖励"
+                    style={({ pressed }) => [styles.trashButton, pressed && styles.pressed]}
+                  >
+                    <Icon name="trash-outline" size={17} color={colors.muted} />
+                  </Pressable>
+                ) : null}
+              </View>
+            );
+          })}
+        </View>
+
+        <View style={styles.softDivider} />
+        <Text style={styles.formLabel}>添加一个家庭奖励</Text>
+        <View style={styles.rewardForm}>
+          <TextInput
+            value={rewardName}
+            onChangeText={setRewardName}
+            placeholder="奖励名称"
+            placeholderTextColor={colors.muted}
+            style={[styles.rewardInput, { flex: 1.5 }]}
+          />
+          <TextInput
+            value={rewardCost}
+            onChangeText={setRewardCost}
+            placeholder="积分"
+            placeholderTextColor={colors.muted}
+            keyboardType="number-pad"
+            style={[styles.rewardInput, { flex: 0.7 }]}
+          />
+          <PrimaryButton label="添加" icon="add" compact onPress={submitReward} />
+        </View>
+      </Card>
+
+      <SectionTitle title="设置" caption="按孩子的状态调整" />
+      <Card>
+        <View style={styles.settingRow}>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.settingTitle}>自动收错题</Text>
+            <Text style={styles.settingSub}>App 里做错的客观题自动进入错题本</Text>
+          </View>
+          <Switch
+            value={state.settings.autoCollectErrors}
+            onValueChange={setAutoCollect}
+            trackColor={{ false: '#DDD4C6', true: colors.green }}
+            thumbColor={colors.white}
+          />
+        </View>
+        <View style={styles.softDivider} />
+        <View style={styles.settingRow}>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.settingTitle}>英语慢速发音</Text>
+            <Text style={styles.settingSub}>听不清时打开，示范音会更慢一些</Text>
+          </View>
+          <Switch
+            value={state.settings.ttsSlow}
+            onValueChange={setTtsSlow}
+            trackColor={{ false: '#DDD4C6', true: colors.green }}
+            thumbColor={colors.white}
+          />
+        </View>
+      </Card>
+
+      <Card tone="yellow" style={{ marginTop: 16 }}>
+        <Text style={styles.footerNote}>
+          录音和照片只保存在这台平板上，不上传。建议每天固定一个时间打开，比周末一次做很多更容易坚持。
+        </Text>
+      </Card>
+    </Page>
+  );
+}
+
+const styles = StyleSheet.create({
+  pressed: { opacity: 0.75 },
+  pageTitle: { fontSize: 28, fontWeight: '900', color: colors.ink, marginTop: 6 },
+  pageSub: { fontSize: 13, color: colors.muted, lineHeight: 20, marginTop: 4 },
+  taskLine: { flexDirection: 'row', alignItems: 'center', gap: 9, paddingVertical: 6 },
+  taskLineText: { flex: 1, fontSize: 14, color: colors.inkSoft, lineHeight: 21 },
+  taskDone: { fontSize: 12, color: colors.green, fontWeight: '700' },
+  softDivider: { height: 1, backgroundColor: colors.line, marginVertical: 14 },
+  askBox: { backgroundColor: '#FBF7EF', borderRadius: 14, padding: 13 },
+  askLabel: { fontSize: 12, color: colors.orange, fontWeight: '800' },
+  askText: { fontSize: 16, color: colors.ink, fontWeight: '700', lineHeight: 25 },
+  verifyStep: { flex: 1, gap: 5 },
+  verifyNum: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    backgroundColor: colors.greenSoft,
+    color: colors.green,
+    fontSize: 12,
+    fontWeight: '900',
+    textAlign: 'center',
+    lineHeight: 22,
+    overflow: 'hidden',
+  },
+  verifyText: { fontSize: 12, color: colors.inkSoft, lineHeight: 18 },
+  statGrid: { flexDirection: 'row', flexWrap: 'wrap', rowGap: 14 },
+  statTile: { width: '50%', alignItems: 'flex-start' },
+  statValue: { fontSize: 27, fontWeight: '900', color: colors.green },
+  statLabel: { fontSize: 12, color: colors.muted, marginTop: 2 },
+  badgeGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 12 },
+  badgeCard: {
+    backgroundColor: colors.card,
+    borderRadius: 20,
+    paddingVertical: 14,
+    paddingHorizontal: 10,
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: '#F0E8DC',
+  },
+  badgeLocked: { opacity: 0.68 },
+  badgeLabel: { fontSize: 13, fontWeight: '800', color: colors.ink, marginTop: 7, textAlign: 'center' },
+  badgeHint: { fontSize: 11, color: colors.muted, marginTop: 3, textAlign: 'center', lineHeight: 16 },
+  pointsRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' },
+  pointsLabel: { fontSize: 12, color: colors.muted },
+  pointsValue: { fontSize: 24, fontWeight: '900', color: colors.ink },
+  pointsHint: { fontSize: 12, color: colors.muted },
+  rewardRow: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 8 },
+  rewardName: { fontSize: 14, fontWeight: '700', color: colors.ink, lineHeight: 21 },
+  rewardCost: { fontSize: 12, color: colors.muted, marginTop: 2 },
+  rewardLocked: { fontSize: 12, color: colors.muted, fontWeight: '700' },
+  trashButton: { padding: 6 },
+  formLabel: { fontSize: 13, color: colors.inkSoft, fontWeight: '800', marginBottom: 8 },
+  rewardForm: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  rewardInput: {
+    borderWidth: 1.5,
+    borderColor: colors.line,
+    backgroundColor: '#FBF8F2',
+    borderRadius: 12,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    fontSize: 14,
+    color: colors.ink,
+  },
+  settingRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  settingTitle: { fontSize: 15, fontWeight: '800', color: colors.ink },
+  settingSub: { fontSize: 12, color: colors.muted, lineHeight: 18, marginTop: 3 },
+  footerNote: { fontSize: 13, color: colors.inkSoft, lineHeight: 21 },
+});

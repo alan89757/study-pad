@@ -1,0 +1,13 @@
+node_modules/
+.expo/
+.expo-home/
+dist/
+dist-check*/
+tmp/
+.npm-cache/
+android/.gradle/
+android/app/build/
+android/build/
+android/app/.cxx/
+*.log
+.DS_Store
