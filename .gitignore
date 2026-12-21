@@ -1,6 +1,10 @@
 node_modules/
 .expo/
 .expo-home/
+# 本地后端地址与 API_KEY，绝不能提交
+.env
+.env.local
+.env.*.local
 dist/
 dist-check*/
 tmp/

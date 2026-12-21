@@ -1,5 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Directory, File, Paths } from 'expo-file-system';
+// 本文件已从 ./types 导入了 AppState 类型，RN 的同名模块必须起别名。
+import { AppState as RNAppState } from 'react-native';
 import {
   createContext,
   useCallback,
@@ -27,6 +29,26 @@ import {
   type FlowSessionInput,
   type Stats,
 } from './logic';
+import { loadApiConfig, loginApi, logoutApi, setServerUrl } from './api/client';
+import {
+  bindLocalState,
+  cachedStats,
+  enqueueFromError,
+  getSyncStatus,
+  logoutSync,
+  onSyncStatus,
+  refreshStats,
+  runSync,
+  scheduleSync,
+  type SyncStatus,
+} from './sync/engine';
+import {
+  enqueue,
+  errorCreatePayload,
+  loadOutbox,
+  pendingCount,
+  type RedeemPayload,
+} from './sync/outbox';
 import type {
   AppState,
   ErrorCause,
@@ -93,6 +115,19 @@ export interface LearningContextValue {
   removeReward: (id: string) => void;
   redeemReward: (reward: Reward) => void;
   dailyErrorTask: ReturnType<typeof getErrorTask>;
+  /** 云端同步状态与登录态，供家长页的「云端同步」区使用。 */
+  sync: SyncStatus;
+  cloudUser: string | null;
+  cloudStats: { stats: Stats; badges: Badge[]; at: number } | null;
+  statsSource: 'cloud' | 'local';
+  loginCloud: (
+    baseUrl: string,
+    username: string,
+    password: string,
+  ) => Promise<void>;
+  logoutCloud: () => Promise<void>;
+  syncNow: () => Promise<void>;
+  uploadPendingErrors: () => Promise<void>;
 }
 
 const LearningContext = createContext<LearningContextValue | null>(null);
@@ -168,11 +203,185 @@ export function LearningProvider({ children }: { children: ReactNode }) {
     return () => clearInterval(timer);
   }, []);
 
+  // -------------------------------------------------------------- 云端同步
+  const [sync, setSync] = useState<SyncStatus>(getSyncStatus);
+  const [cloudUser, setCloudUser] = useState<string | null>(null);
+  const [cloudStats, setCloudStats] = useState<{
+    stats: Stats;
+    badges: Badge[];
+    at: number;
+  } | null>(null);
+  const stateRef = useRef(state);
+  const errorsRef = useRef(errors);
+  stateRef.current = state;
+  errorsRef.current = errors;
+  const seenSessions = useRef<Set<string> | null>(null);
+  const seenRedeems = useRef<Set<string> | null>(null);
+  const seenBonus = useRef<Set<string> | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      const config = await loadApiConfig();
+      await loadOutbox();
+      bindLocalState({
+        getState: () => stateRef.current,
+        getErrors: () => errorsRef.current,
+        saveState: setState,
+        saveErrors: setErrors,
+        setPoints: (points) =>
+          setState((prev) => (prev.points === points ? prev : { ...prev, points })),
+      });
+      if (config.user?.username && alive) setCloudUser(config.user.username);
+      const cached = await cachedStats();
+      if (cached && alive)
+        setCloudStats({
+          stats: cached.stats as unknown as Stats,
+          badges: cached.badges as Badge[],
+          at: cached.at,
+        });
+      // 基线：已在本地的只追加数据不再重复上行。
+      const snapshot = stateRef.current;
+      seenSessions.current = new Set(snapshot.sessions.map((item) => item.id));
+      seenRedeems.current = new Set(snapshot.redemptions.map((item) => item.id));
+      seenBonus.current = new Set(snapshot.bonusDates);
+      if (config.token) {
+        await runSync();
+        if (alive) setSync(getSyncStatus());
+      }
+    })().catch((error) => console.warn('sync bootstrap failed', error));
+    const offStatus = onSyncStatus((next) => {
+      if (alive) setSync(next);
+    });
+    const subscription = RNAppState.addEventListener('change', (next) => {
+      if (next === 'active') void runSync();
+    });
+    return () => {
+      alive = false;
+      offStatus();
+      subscription.remove();
+    };
+  }, []);
+
+  // 只追加的数据用声明式差量入队，避免漏在某个动作里。
+  useEffect(() => {
+    if (!hydrated || !seenSessions.current) return;
+    const fresh = state.sessions.filter(
+      (item) => !seenSessions.current!.has(item.id),
+    );
+    if (fresh.length === 0) return;
+    for (const item of fresh) seenSessions.current!.add(item.id);
+    void enqueue({ kind: 'sessions', items: fresh }).then(() => scheduleSync());
+  }, [state.sessions, hydrated]);
+
+  useEffect(() => {
+    if (!hydrated || !seenBonus.current) return;
+    const fresh = state.bonusDates.filter((date) => !seenBonus.current!.has(date));
+    if (fresh.length === 0) return;
+    for (const date of fresh) seenBonus.current!.add(date);
+    void (async () => {
+      for (const date of fresh) await enqueue({ kind: 'day', date });
+      scheduleSync();
+    })();
+  }, [state.bonusDates, hydrated]);
+
+  useEffect(() => {
+    if (!hydrated || !seenRedeems.current) return;
+    const fresh = state.redemptions.filter(
+      (item) => !seenRedeems.current!.has(item.id),
+    );
+    if (fresh.length === 0) return;
+    for (const item of fresh) seenRedeems.current!.add(item.id);
+    void (async () => {
+      for (const item of fresh) {
+        const payload: RedeemPayload = {
+          id: item.id,
+          rewardName: item.rewardName,
+          cost: item.cost,
+          date: item.date,
+        };
+        await enqueue({ kind: 'redeem', payload });
+      }
+      scheduleSync();
+    })();
+  }, [state.redemptions, hydrated]);
+
+  // 低频状态（设置 / 奖励 / 起始日 / 打卡）整包上行。
+  useEffect(() => {
+    if (!hydrated) return;
+    void enqueue({ kind: 'snapshot' }).then(() => scheduleSync(6000));
+  }, [
+    hydrated,
+    state.settings,
+    state.rewards,
+    state.startDate,
+    state.progress,
+  ]);
+
   const showToast = useCallback((message: string) => {
     setToast(message);
     if (toastTimer.current) clearTimeout(toastTimer.current);
     toastTimer.current = setTimeout(() => setToast(null), 2400);
   }, []);
+
+  const loginCloud = useCallback(
+    async (baseUrl: string, username: string, password: string) => {
+      const clean = baseUrl.trim().replace(/\/$/, '');
+      if (!clean) throw new Error('请填写服务地址');
+      await AsyncStorage.setItem(
+        'xiaobu:backup:v1',
+        JSON.stringify({ state: stateRef.current, errors: errorsRef.current }),
+      ).catch(() => undefined);
+      await setServerUrl(clean);
+      const session = await loginApi(username, password);
+      setCloudUser(session.user.username);
+      await enqueue({ kind: 'bootstrap' });
+      seenSessions.current = new Set();
+      seenRedeems.current = new Set();
+      seenBonus.current = new Set();
+      await runSync();
+      const fresh = await refreshStats();
+      if (fresh)
+        setCloudStats({
+          stats: fresh.stats as unknown as Stats,
+          badges: fresh.badges as Badge[],
+          at: fresh.at,
+        });
+      showToast('云端已连接');
+    },
+    [showToast],
+  );
+
+  const logoutCloud = useCallback(async () => {
+    await logoutApi().catch(() => undefined);
+    await logoutSync();
+    setCloudUser(null);
+    setCloudStats(null);
+    showToast('已退出云端，数据仍在本机');
+  }, [showToast]);
+
+  const syncNow = useCallback(async () => {
+    const next = await runSync();
+    if (next.phase === 'idle') {
+      const fresh = await refreshStats().catch(() => null);
+      if (fresh)
+        setCloudStats({
+          stats: fresh.stats as unknown as Stats,
+          badges: fresh.badges as Badge[],
+          at: fresh.at,
+        });
+      showToast(pendingCount() > 0 ? `还有 ${pendingCount()} 条待同步` : '已同步到云端');
+    } else {
+      showToast(next.message ?? '同步未完成，稍后自动重试');
+    }
+  }, [showToast]);
+
+  const uploadPendingErrors = useCallback(async () => {
+    for (const error of errorsRef.current) await enqueueFromError(error);
+    await enqueue({ kind: 'snapshot' });
+    await runSync();
+    showToast('已重新上传全部数据');
+  }, [showToast]);
 
   useEffect(
     () => () => {
@@ -240,6 +449,12 @@ export function LearningProvider({ children }: { children: ReactNode }) {
         }
         return [...prev, createQuestionError(question)];
       });
+      // 服务端 upsert 同样实现"已存在则清零连对"，所以两个分支只需入队一次。
+      void enqueue({
+        kind: 'errorCreate',
+        id,
+        payload: errorCreatePayload(question, { createdAt: now }),
+      }).then(() => scheduleSync());
       if (!errors.some((item) => item.id === id)) {
         showToast('已加入错题本');
       }
@@ -269,6 +484,19 @@ export function LearningProvider({ children }: { children: ReactNode }) {
             : error,
         ),
       );
+      // 幂等键在入队时就固定：断网重放同一次重做不会二次发分。
+      void enqueue({
+        kind: 'review',
+        errorId: id,
+        payload: {
+          id: `rv-${id}-${Date.now()}`,
+          correct,
+          reviewCount: item.reviewCount + 1,
+          correctStreak: nextStreak,
+          mastered,
+          reviewedAt: now,
+        },
+      }).then(() => scheduleSync());
       if (correct) {
         setState((prev) => ({
           ...prev,
@@ -316,6 +544,24 @@ export function LearningProvider({ children }: { children: ReactNode }) {
         imageUri,
       };
       setErrors((prev) => [item, ...prev]);
+      void (async () => {
+        await enqueue({
+          kind: 'errorCreate',
+          id,
+          payload: {
+            id,
+            kind: 'photo',
+            subject: item.subject,
+            unit: item.unit,
+            sourceLabel: item.sourceLabel,
+            cause: item.cause,
+            note: item.note ?? null,
+            createdAt: now,
+          },
+        });
+        await enqueue({ kind: 'photo', errorId: id, uri: imageUri });
+        scheduleSync();
+      })();
       showToast('已存入错题本');
     },
     [showToast],
@@ -326,6 +572,7 @@ export function LearningProvider({ children }: { children: ReactNode }) {
     setErrors((prev) =>
       prev.map((error) => (error.id === id ? { ...error, cause, updatedAt: now } : error)),
     );
+    void enqueue({ kind: 'errorPatch', id, patch: { cause } }).then(() => scheduleSync());
   }, []);
 
   const deleteError = useCallback(async (id: string) => {
@@ -339,6 +586,8 @@ export function LearningProvider({ children }: { children: ReactNode }) {
       }
     }
     setErrors((prev) => prev.filter((error) => error.id !== id));
+    await enqueue({ kind: 'errorDelete', id });
+    scheduleSync();
   }, [errors]);
 
   const setAutoCollect = useCallback((value: boolean) => {
@@ -399,8 +648,12 @@ export function LearningProvider({ children }: { children: ReactNode }) {
 
   const tasks = useMemo(() => getTasksForDate(today), [today]);
   const countdown = useMemo(() => examCountdown(today), [today]);
-  const stats = useMemo(() => getStats(state, errors, today), [state, errors, today]);
-  const badges = useMemo(() => getBadges(state, errors), [state, errors]);
+  // 服务端为唯一统计口径；cloudStats 是最近一次成功同步的缓存，
+  // 从未同步过（首次登录前）才退回本地计算。
+  const localStats = useMemo(() => getStats(state, errors, today), [state, errors, today]);
+  const localBadges = useMemo(() => getBadges(state, errors), [state, errors]);
+  const stats = cloudStats?.stats ?? localStats;
+  const badges = cloudStats?.badges ?? localBadges;
   const streak = useMemo(() => getStreak(state, today), [state, today]);
   const dailyErrorTask = useMemo(() => getErrorTask(today), [today]);
 
@@ -434,6 +687,14 @@ export function LearningProvider({ children }: { children: ReactNode }) {
     removeReward,
     redeemReward,
     dailyErrorTask,
+    sync,
+    cloudUser,
+    cloudStats,
+    statsSource: cloudStats ? 'cloud' : 'local',
+    loginCloud,
+    logoutCloud,
+    syncNow,
+    uploadPendingErrors,
   };
 
   return <LearningContext.Provider value={value}>{children}</LearningContext.Provider>;

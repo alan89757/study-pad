@@ -29,6 +29,148 @@ function talkPrompt(tasks: PlanTask[], progress: Record<string, boolean> | undef
   return '今天最想夸自己什么？';
 }
 
+function CloudSyncCard() {
+  const {
+    sync,
+    cloudUser,
+    cloudStats,
+    statsSource,
+    loginCloud,
+    logoutCloud,
+    syncNow,
+    uploadPendingErrors,
+  } = useLearning();
+  const [open, setOpen] = useState(false);
+  const [baseUrl, setBaseUrl] = useState('');
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const connected = Boolean(cloudUser);
+  const phaseLabel: Record<typeof sync.phase, string> = {
+    idle: sync.pending > 0 ? `${sync.pending} 条待同步` : '已同步',
+    running: '正在同步…',
+    offline: '网络不可达，稍后自动重试',
+    unauthorized: '登录已过期，请重新登录',
+    error: sync.message ?? '同步未完成',
+  };
+  const dotColor =
+    sync.phase === 'unauthorized' || sync.phase === 'error'
+      ? '#D9534F'
+      : sync.phase === 'offline'
+        ? colors.orange
+        : colors.green;
+
+  const submit = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await loginCloud(baseUrl || defaultUrl(), username, password);
+      setPassword('');
+      setUsername('');
+    } catch (cause) {
+      setError((cause as Error).message || '登录失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Card style={{ marginTop: 16 }}>
+      <Pressable
+        onPress={() => setOpen((value) => !value)}
+        accessibilityRole="button"
+        style={styles.cloudHeader}
+      >
+        <View style={[styles.cloudDot, { backgroundColor: dotColor }]} />
+        <View style={{ flex: 1 }}>
+          <Text style={styles.settingTitle}>云端同步</Text>
+          <Text style={styles.settingSub}>
+            {connected
+              ? `${cloudUser} · ${phaseLabel[sync.phase]}`
+              : '未连接 · 数据只在这台平板上'}
+          </Text>
+        </View>
+        <Text style={styles.cloudChevron}>{open ? '收起' : '展开'}</Text>
+      </Pressable>
+
+      {open ? (
+        <View style={{ marginTop: 12 }}>
+          {statsSource === 'cloud' && cloudStats ? (
+            <Text style={styles.cloudNote}>
+              看板数字来自云端，截至{' '}
+              {new Date(cloudStats.at).toLocaleString('zh-CN', { hour12: false })}
+            </Text>
+          ) : (
+            <Text style={styles.cloudNote}>
+              当前数字由本机计算，连接云端后改按服务端统计口径。
+            </Text>
+          )}
+
+          {!connected ? (
+            <View style={{ gap: 8, marginTop: 10 }}>
+              <TextInput
+                value={baseUrl}
+                onChangeText={setBaseUrl}
+                placeholder={defaultUrl() || '服务地址，如 http://IP:3001/api'}
+                placeholderTextColor={colors.muted}
+                autoCapitalize="none"
+                keyboardType="url"
+                style={styles.cloudInput}
+              />
+              <TextInput
+                value={username}
+                onChangeText={setUsername}
+                placeholder="账号"
+                placeholderTextColor={colors.muted}
+                autoCapitalize="none"
+                style={[styles.cloudInput, { flex: 1 }]}
+              />
+              <TextInput
+                value={password}
+                onChangeText={setPassword}
+                placeholder="密码"
+                placeholderTextColor={colors.muted}
+                secureTextEntry
+                style={[styles.cloudInput, { flex: 1 }]}
+              />
+              <View style={{ flexDirection: 'row', gap: 8 }}>
+                <PrimaryButton
+                  label={busy ? '连接中…' : '连接'}
+                  icon="cloud-upload-outline"
+                  compact
+                  onPress={submit}
+                />
+              </View>
+              {error ? <Text style={styles.cloudError}>{error}</Text> : null}
+            </View>
+          ) : (
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
+              <SecondaryButton label="立即同步" icon="refresh" compact onPress={() => void syncNow()} />
+              <SecondaryButton
+                label="重新上传全部"
+                icon="cloud-upload-outline"
+                compact
+                onPress={() => void uploadPendingErrors()}
+              />
+              <SecondaryButton label="退出登录" icon="log-out-outline" compact onPress={() => void logoutCloud()} />
+            </View>
+          )}
+
+          {sync.message && connected ? (
+            <Text style={styles.cloudNote}>{sync.message}</Text>
+          ) : null}
+        </View>
+      ) : null}
+    </Card>
+  );
+}
+
+function defaultUrl() {
+  return process.env.EXPO_PUBLIC_API_URL ?? '';
+}
+
 export function ParentScreen() {
   const {
     state,
@@ -258,9 +400,13 @@ export function ParentScreen() {
         </View>
       </Card>
 
+      <CloudSyncCard />
+
       <Card tone="yellow" style={{ marginTop: 16 }}>
         <Text style={styles.footerNote}>
-          录音和照片只保存在这台平板上，不上传。建议每天固定一个时间打开，比周末一次做很多更容易坚持。
+          登录云端后，打卡、练习记录与错题（含照片）会同步到服务器，换平板不丢数据；
+          英语录音仍只保存在这台平板上。未登录时一切照常可用，数据留在本机。
+          建议每天固定一个时间打开，比周末一次做很多更容易坚持。
         </Text>
       </Card>
     </Page>
@@ -331,6 +477,21 @@ const styles = StyleSheet.create({
     color: colors.ink,
   },
   settingRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  cloudHeader: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  cloudDot: { width: 10, height: 10, borderRadius: 5 },
+  cloudChevron: { fontSize: 12, color: colors.muted, fontWeight: '700' },
+  cloudInput: {
+    borderWidth: 1.5,
+    borderColor: colors.line,
+    backgroundColor: '#FBF8F2',
+    borderRadius: 12,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    fontSize: 14,
+    color: colors.ink,
+  },
+  cloudNote: { fontSize: 12, color: colors.muted, lineHeight: 19, marginTop: 8 },
+  cloudError: { fontSize: 13, color: '#D9534F', fontWeight: '700', marginTop: 6 },
   settingTitle: { fontSize: 15, fontWeight: '800', color: colors.ink },
   settingSub: { fontSize: 12, color: colors.muted, lineHeight: 18, marginTop: 3 },
   footerNote: { fontSize: 13, color: colors.inkSoft, lineHeight: 21 },
