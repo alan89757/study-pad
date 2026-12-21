@@ -226,6 +226,8 @@ async function uploadPhoto(op: Extract<Op, { kind: 'photo' }>) {
 }
 
 async function readBytes(uri: string): Promise<Uint8Array | null> {
+  // 从云端恢复的错题本机没有图片文件，没有可上传的字节。
+  if (!uri) return null;
   try {
     return await new File(uri).bytes();
   } catch {
@@ -334,7 +336,7 @@ export async function enqueueFromError(error: ErrorItem) {
         createdAt: error.createdAt,
       },
     });
-    await enqueue({ kind: 'photo', errorId: error.id, uri: error.imageUri });
+    await enqueue({ kind: 'photo', errorId: error.id, uri: error.imageUri ?? '' });
   }
   // 用一条合成复习把已有的连对/掌握状态带到云端（幂等键固定，不会二次发分）。
   if (error.reviewCount > 0) {

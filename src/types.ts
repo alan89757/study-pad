@@ -201,7 +201,11 @@ export interface ErrorBase {
 
 export interface PhotoError extends ErrorBase {
   kind: 'photo';
-  imageUri: string;
+  /** 本机文件路径；从云端恢复的错题可能没有本机文件。 */
+  imageUri?: string;
+  /** 云端文件 id 与是否存在云端照片（换设备恢复后本机 imageUri 会失效）。 */
+  fileId?: number;
+  hasPhoto?: boolean;
 }
 
 export interface QuestionError extends ErrorBase {

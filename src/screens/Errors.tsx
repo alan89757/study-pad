@@ -11,6 +11,7 @@ import {
 
 import { checkFill, dailyErrorLimit, dueErrorQueue } from '../logic';
 import { PlayButton } from '../learn';
+import { CloudPhoto } from '../sync/CloudPhoto';
 import { useLearning } from '../store';
 import { colors, toneMap } from '../theme';
 import type { ErrorCause, ErrorItem, PhotoDraft, QuestionError, Subject } from '../types';
@@ -152,7 +153,13 @@ export function ErrorBookScreen() {
                 style={({ pressed }) => [styles.errorCard, pressed && styles.pressed]}
               >
                 {isPhoto ? (
-                  <Image source={{ uri: error.imageUri }} style={styles.thumb} resizeMode="cover" />
+                  <CloudPhoto
+                    errorId={error.id}
+                    localUri={error.imageUri}
+                    hasCloud={Boolean(error.hasPhoto ?? error.fileId)}
+                    style={styles.thumb}
+                    resizeMode="cover"
+                  />
                 ) : (
                   <IconBubble
                     name={error.subject === 'chinese' ? 'book-outline' : 'headset-outline'}
@@ -271,7 +278,13 @@ function ErrorReviewBody({
 
       {error.kind === 'photo' ? (
         <>
-          <Image source={{ uri: error.imageUri }} style={styles.photo} resizeMode="contain" />
+          <CloudPhoto
+            errorId={error.id}
+            localUri={error.imageUri}
+            hasCloud={Boolean(error.hasPhoto ?? error.fileId)}
+            style={styles.photo}
+            resizeMode="contain"
+          />
           <Text style={styles.photoHint}>先在纸上重做这道题，再告诉家长结果。</Text>
           {error.note ? <Text style={styles.photoNote}>备注：{error.note}</Text> : null}
           {error.mastered ? (

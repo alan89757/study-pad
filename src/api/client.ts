@@ -211,8 +211,17 @@ export const api = {
     return data as { fileId: number; url: string; mime: string; reused: boolean };
   },
 
-  /** 照片地址需要带 Bearer 才能取，交给 <Image> 用前先换成完整 URL。 */
+  /** 照片地址需要带 Bearer 才能取，交给 <Image> 用前先换成签名链接。 */
   fileUrl: (fileId: number) => `${current.baseUrl}/files/${fileId}`,
+
+  /** 换取带签名的短期照片链接（<Image> 带不了请求头，只能靠签名）。 */
+  photoHref: async (errorId: string) => {
+    const { data } = await request(
+      `/errors/${encodeURIComponent(errorId)}/photo-url`,
+    );
+    const href = (data as { url?: string }).url;
+    return href ? current.baseUrl + href : null;
+  },
 };
 
 export { CONFIG_KEY };

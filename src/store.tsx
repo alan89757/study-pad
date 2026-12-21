@@ -577,7 +577,8 @@ export function LearningProvider({ children }: { children: ReactNode }) {
 
   const deleteError = useCallback(async (id: string) => {
     const item = errors.find((error) => error.id === id);
-    if (item?.kind === 'photo') {
+    if (item?.kind === 'photo' && item.imageUri) {
+      // 从云端恢复的错题没有本机文件，此时只清云端记录，不去开不存在的文件。
       try {
         const file = new File(item.imageUri);
         if (file.exists) file.delete();
