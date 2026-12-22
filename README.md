@@ -69,6 +69,19 @@ EXPO_PUBLIC_API_KEY=与服务端 .env 中的 API_KEY 相同
 
 需要 JDK 17、Android SDK（compileSdk 37），以及 Android NDK 27.1.12297006。
 
+> **本机已知坑**：系统环境变量 `GRADLE_USER_HOME` 被设成了 `D:\gradle\.gradle`，
+> 但这台机器**没有 D 盘**，直接构建会报
+> `Could not create parent directory for lock file D:\gradle\...`。
+> 打包前先在本会话覆盖掉它（不要改系统设置，除非你确认要永久修正）：
+>
+> ```powershell
+> $env:GRADLE_USER_HOME = "$env:USERPROFILE\.gradle"
+> $env:JAVA_HOME = 'C:\Program Files\Android\Android Studio\jbr'   # 本机唯一可用的 JDK 17
+> $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
+> ```
+>
+> （PATH 里还有一条同样失效的 `D:\Programs\nodejs\pnpm`，是同一批历史残留。）
+
 ```bash
 # 如果尚未生成 android 目录
 npx expo prebuild --platform android --no-install

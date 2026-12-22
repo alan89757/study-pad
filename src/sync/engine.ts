@@ -83,7 +83,12 @@ export async function runSync(): Promise<SyncStatus> {
   }
   const queue = pendingOps();
   if (queue.length === 0) {
-    publish({ phase: 'idle', message: null });
+    // 队列为空也要拉一次统计：否则冷启动会一直显示 AsyncStorage 里的旧缓存
+    // （实测：库里 streak=1，界面停在登录时的 0）。
+    if (status.phase !== 'running') {
+      publish({ phase: 'idle', message: null });
+      void refreshStats().catch(() => undefined);
+    }
     return status;
   }
 
@@ -363,7 +368,21 @@ export async function refreshStats() {
   const payload = { stats, badges, at: Date.now() };
   await AsyncStorage.setItem(STATS_KEY, JSON.stringify(payload)).catch(() => undefined);
   applyServerPoints(Number((stats as { points?: number }).points));
+  // 必须回推给界面：后台自动同步刷新了缓存，但 React 状态若不同步，
+  // 家长页会继续显示上一次登录时的旧数字（实测踩过：库里 streak=1，界面仍是 0）。
+  for (const listener of statsListeners) listener(payload);
   return payload;
+}
+
+const statsListeners = new Set<(payload: { stats: unknown; badges: unknown[]; at: number }) => void>();
+
+export function onStatsUpdate(
+  listener: (payload: { stats: unknown; badges: unknown[]; at: number }) => void,
+) {
+  statsListeners.add(listener);
+  return () => {
+    statsListeners.delete(listener);
+  };
 }
 
 export async function cachedStats(): Promise<{

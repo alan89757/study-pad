@@ -36,6 +36,7 @@ import {
   enqueueFromError,
   getSyncStatus,
   logoutSync,
+  onStatsUpdate,
   onSyncStatus,
   refreshStats,
   runSync,
@@ -253,12 +254,22 @@ export function LearningProvider({ children }: { children: ReactNode }) {
     const offStatus = onSyncStatus((next) => {
       if (alive) setSync(next);
     });
+    // 后台同步刷新统计后要立刻回推界面，否则家长页会停在旧数字。
+    const offStats = onStatsUpdate((payload) => {
+      if (!alive) return;
+      setCloudStats({
+        stats: payload.stats as unknown as Stats,
+        badges: payload.badges as Badge[],
+        at: payload.at,
+      });
+    });
     const subscription = RNAppState.addEventListener('change', (next) => {
       if (next === 'active') void runSync();
     });
     return () => {
       alive = false;
       offStatus();
+      offStats();
       subscription.remove();
     };
   }, []);
