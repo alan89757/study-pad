@@ -24,18 +24,53 @@ import {
   getStreak,
   getTasksForDate,
   markTaskDone,
+  subjectLabel,
   todayKey,
   type Badge,
   type FlowSessionInput,
   type Stats,
 } from './logic';
-import { loadApiConfig, loginApi, logoutApi, setServerUrl } from './api/client';
+import {
+  api,
+  isLoggedIn,
+  loadApiConfig,
+  loginApi,
+  logoutApi,
+  setServerUrl,
+  PAPER_MIX,
+  type ApiError,
+} from './api/client';
+import {
+  applyScope,
+  capabilities,
+  loadCapabilities,
+  onCapabilitiesChange,
+  refreshCapabilities,
+  type ServerCaps,
+} from './config';
+import {
+  buildSubmitAnswers,
+  courseToSubject,
+  summarizeGrade,
+  submissionIdFor,
+  wrongResults,
+} from './papers/logic';
+import {
+  findLatestPaper,
+  findTodayPaper,
+  loadPaper,
+  paperTitle,
+  savePaper,
+  scopeOfMeta,
+  type PaperScope,
+} from './papers/store';
 import {
   bindLocalState,
   cachedStats,
   enqueueFromError,
   getSyncStatus,
   logoutSync,
+  onPaperGrade,
   onStatsUpdate,
   onSyncStatus,
   refreshStats,
@@ -47,7 +82,9 @@ import {
   enqueue,
   errorCreatePayload,
   loadOutbox,
+  paperErrorPayload,
   pendingCount,
+  type ErrorCreatePayload,
   type RedeemPayload,
 } from './sync/outbox';
 import type {
@@ -55,16 +92,35 @@ import type {
   ErrorCause,
   ErrorItem,
   FlowQuestion,
+  PaperAnswerDraft,
+  PaperGrade,
   PhotoDraft,
   PhotoError,
+  QuestionError,
   Reward,
   Screen,
+  StoredPaper,
   Tab,
 } from './types';
 
 const STATE_KEY = 'xiaobu:state:v1';
 const ERRORS_KEY = 'xiaobu:errors:v1';
 const PHOTO_DIR = 'photos';
+
+/**
+ * 数学页的状态机（对应第三轮确认的六种界面）：
+ * needsLogin 未登录云端 / unsupported 服务端没有数学题库 /
+ * ready 拿到当天的卷 / stale 只有往期的缓存卷 /
+ * offline 没网且没缓存 / failed 服务端明确报错（如题库不足）
+ */
+export type PaperStatus =
+  | 'idle'
+  | 'needsLogin'
+  | 'unsupported'
+  | 'ready'
+  | 'stale'
+  | 'offline'
+  | 'failed';
 
 const DEFAULT_REWARDS: Reward[] = [
   { id: 'reward-snack', name: '一次喜欢的小点心', cost: 60 },
@@ -129,6 +185,18 @@ export interface LearningContextValue {
   logoutCloud: () => Promise<void>;
   syncNow: () => Promise<void>;
   uploadPendingErrors: () => Promise<void>;
+  /** 服务端能力探测（subjects / 账号册次），数学 tab 的显示判据。 */
+  caps: ServerCaps;
+  /** 当前缓存的卷（题面 + 作答草稿 + 判分结果）。 */
+  paper: StoredPaper | null;
+  /** 数学页的六种状态，见 MathScreen 的空态文案表。 */
+  paperStatus: PaperStatus;
+  paperMessage: string | null;
+  paperBusy: boolean;
+  refreshPaper: (force?: boolean) => Promise<void>;
+  savePaperDraft: (code: string, draft: Record<string, PaperAnswerDraft>) => void;
+  submitPaper: (code: string) => Promise<void>;
+  setCloudScope: (scope: { grade?: number; volume?: number }) => Promise<void>;
 }
 
 const LearningContext = createContext<LearningContextValue | null>(null);
@@ -358,6 +426,8 @@ export function LearningProvider({ children }: { children: ReactNode }) {
           badges: fresh.badges as Badge[],
           at: fresh.at,
         });
+      // 顺手把「这台服务端有没有数学题库」探出来，数学页首屏就不用等。
+      void refreshCapabilities().catch(() => undefined);
       showToast('云端已连接');
     },
     [showToast],
@@ -368,6 +438,10 @@ export function LearningProvider({ children }: { children: ReactNode }) {
     await logoutSync();
     setCloudUser(null);
     setCloudStats(null);
+    // 云端题库的卷里可能带着答案，退出登录就不再留在界面上（缓存本身按 14 天清理）。
+    setPaper(null);
+    setPaperStatus('idle');
+    setPaperMessage(null);
     showToast('已退出云端，数据仍在本机');
   }, [showToast]);
 
@@ -658,6 +732,286 @@ export function LearningProvider({ children }: { children: ReactNode }) {
     [showToast, state.points],
   );
 
+  // ------------------------------------------------------------ 云端题库（数学）
+  const [caps, setCaps] = useState<ServerCaps>(capabilities);
+  const [paper, setPaper] = useState<StoredPaper | null>(null);
+  const [paperStatus, setPaperStatus] = useState<PaperStatus>('idle');
+  const [paperMessage, setPaperMessage] = useState<string | null>(null);
+  const [paperBusy, setPaperBusy] = useState(false);
+  const capsRef = useRef(caps);
+  const paperRef = useRef<StoredPaper | null>(null);
+  capsRef.current = caps;
+  paperRef.current = paper;
+
+  useEffect(() => {
+    void loadCapabilities().then(setCaps);
+    return onCapabilitiesChange(setCaps);
+  }, []);
+
+  /**
+   * 进数学页时调用。服务端抽卷同日幂等，所以"每次进页都抽一次"是安全的；
+   * 本机已有当天的卷就直接用，避免来回切页刷请求。
+   */
+  const refreshPaper = useCallback(async (force = false) => {
+    if (!isLoggedIn()) {
+      setPaper(null);
+      setPaperStatus('needsLogin');
+      setPaperMessage(null);
+      return;
+    }
+    setPaperBusy(true);
+    setPaperMessage(null);
+    let next = capsRef.current;
+    try {
+      next = await refreshCapabilities();
+    } catch (error) {
+      const status = (error as ApiError).status ?? 0;
+      if (status === 401) {
+        setPaperStatus('needsLogin');
+        setPaperMessage('登录已过期，请在家长页重新登录');
+        setPaperBusy(false);
+        return;
+      }
+      // 探测本身失败（多半是网络）就沿用上次结论，不把"没连上"说成"不支持"。
+    }
+    if (!next.serverSupportsMath) {
+      setPaperStatus('unsupported');
+      setPaperBusy(false);
+      return;
+    }
+    const scope: PaperScope = {
+      course: 'math',
+      grade: next.scope.grade,
+      volume: next.scope.volume,
+    };
+    if (!force) {
+      const today = await findTodayPaper(scope);
+      if (today) {
+        setPaper(today);
+        setPaperStatus('ready');
+        setPaperBusy(false);
+        return;
+      }
+    }
+    try {
+      const result = await api.drawPaper({
+        course: scope.course,
+        grade: scope.grade,
+        volume: scope.volume,
+        // 配比由 App 钉死（本期不做多选），不依赖服务端默认值哪天被改。
+        mix: PAPER_MIX,
+        redraw: force,
+      });
+      const existing = await loadPaper(result.paper.code);
+      const stored: StoredPaper = existing
+        ? { ...existing, paper: result.paper, questions: result.items }
+        : {
+            paper: result.paper,
+            questions: result.items,
+            answers: {},
+            grade: null,
+            submittedAt: null,
+            submitting: null,
+            updatedAt: new Date().toISOString(),
+          };
+      await savePaper(stored, scope);
+      setPaper(stored);
+      setPaperStatus('ready');
+    } catch (error) {
+      const apiError = error as ApiError;
+      const latest = await findLatestPaper(scope);
+      if (latest) {
+        // 有旧卷就先能练：界面会标注这是哪一天的卷（Q7 的离线兜底）。
+        setPaper(latest);
+        setPaperStatus('stale');
+      } else {
+        setPaper(null);
+        setPaperStatus(apiError.status === 0 ? 'offline' : 'failed');
+      }
+      setPaperMessage(apiError.status === 0 ? '网络不可达，稍后再试' : apiError.message);
+    } finally {
+      setPaperBusy(false);
+    }
+  }, []);
+
+  /** 逐题写答案都先落本机再考虑上传，所以这里只写缓存。 */
+  const savePaperDraft = useCallback(
+    (code: string, draft: Record<string, PaperAnswerDraft>) => {
+      const current = paperRef.current;
+      if (!current || current.paper.code !== code) return;
+      const next: StoredPaper = {
+        ...current,
+        answers: { ...current.answers, ...draft },
+      };
+      setPaper(next);
+      void savePaper(next, scopeOfMeta(next.paper));
+    },
+    [],
+  );
+
+  /** 错题回填：与内置题走同一条 upsert 语义（已存在则清零连对）。 */
+  const collectPaperError = useCallback((payload: ErrorCreatePayload) => {
+    const now = new Date().toISOString();
+    setErrors((prev) => {
+      const existing = prev.find((item) => item.id === payload.id);
+      if (existing) {
+        return prev.map((item) =>
+          item.id === payload.id
+            ? {
+                ...item,
+                correctStreak: 0,
+                mastered: false,
+                updatedAt: now,
+                cause: item.cause ?? '待分析',
+              }
+            : item,
+        );
+      }
+      const item: QuestionError = {
+        id: payload.id,
+        kind: 'question',
+        subject: payload.subject,
+        unit: payload.unit,
+        cause: '待分析',
+        sourceLabel: payload.sourceLabel,
+        createdAt: now,
+        updatedAt: now,
+        reviewCount: 0,
+        correctStreak: 0,
+        mastered: false,
+        questionKind: payload.questionKind ?? 'choice',
+        prompt: payload.prompt ?? '',
+        options: payload.options,
+        answerIndex: payload.answerIndex,
+        acceptable: payload.acceptable,
+        explanation: payload.explanation ?? '',
+        skill: payload.skill ?? 'practice',
+        questionCode: payload.questionCode,
+      };
+      return [...prev, item];
+    });
+    void enqueue({ kind: 'errorCreate', id: payload.id, payload }).then(() =>
+      scheduleSync(),
+    );
+  }, []);
+
+  /**
+   * 交卷结果落地。同步层重放成功时也会调到这里，
+   * 所以"离线交卷 → 回网自动出分"不需要界面在场。
+   */
+  const applyPaperGrade = useCallback(
+    async (paperCode: string, grade: PaperGrade) => {
+      const stored = await loadPaper(paperCode);
+      if (!stored) return;
+      const next: StoredPaper = { ...stored, grade, submitting: null };
+      await savePaper(next, scopeOfMeta(next.paper));
+      setPaper((prev) => (prev && prev.paper.code === paperCode ? next : prev));
+      if (grade.reused) return;
+      // 重做不再产生记录：一张卷只有一份成绩（服务端同样只存第一份）。
+      const subject = courseToSubject(stored.paper.course);
+      if (!subject) return;
+      const title = paperTitle(stored.paper, subjectLabel(subject)).slice(0, 120);
+      const summary = summarizeGrade(grade, stored.answers);
+      finishSession({
+        contentId: stored.paper.code,
+        title,
+        subject,
+        // 数学练习记成 quiz：服务端 stats 只有 quiz 这一格看正确率，
+        // 且不会污染"语文阅读 / 英语听力"两个既有口径。
+        skill: 'quiz',
+        correct: summary.correct,
+        total: summary.total,
+        shortTotal: summary.shortTotal,
+        shortPassed: summary.shortPassed,
+      });
+      if (stateRef.current.settings.autoCollectErrors) {
+        for (const result of wrongResults(grade)) {
+          const question = stored.questions.find(
+            (item) => item.code === result.code,
+          );
+          if (!question) continue;
+          const payload = paperErrorPayload(result, question, {
+            subject,
+            sourceLabel: title,
+            unit: stored.paper.unit,
+            createdAt: new Date().toISOString(),
+          });
+          if (payload) collectPaperError(payload);
+        }
+      }
+      showToast(
+        grade.total > 0
+          ? `数学判完成绩：对 ${grade.correct} / 共 ${grade.total}`
+          : '数学卷已判分（本卷没有可自动判分的题）',
+      );
+    },
+    [collectPaperError, finishSession, showToast],
+  );
+
+  useEffect(
+    () =>
+      onPaperGrade((code, grade) => {
+        void applyPaperGrade(code, grade).catch((error) =>
+          console.warn('apply paper grade failed', error),
+        );
+      }),
+    [applyPaperGrade],
+  );
+
+  const submitPaper = useCallback(async (code: string) => {
+    const current = paperRef.current;
+    if (!current || current.paper.code !== code) return;
+    if (current.grade) return;
+    const submitting =
+      current.submitting ?? {
+        submissionId: submissionIdFor(code),
+        at: Date.now(),
+      };
+    const pending: StoredPaper = { ...current, submitting, submittedAt: Date.now() };
+    await savePaper(pending, scopeOfMeta(pending.paper));
+    setPaper(pending);
+    await enqueue({
+      kind: 'paperSubmit',
+      paperCode: code,
+      payload: {
+        submissionId: submitting.submissionId,
+        answers: buildSubmitAnswers(current.questions, current.answers),
+      },
+    });
+    await runSync();
+    const stored = await loadPaper(code);
+    if (stored?.grade) {
+      setPaper(stored);
+      setPaperMessage(null);
+    } else {
+      // 没出分不代表丢了：答卷已在队列里，回网会自动重放。
+      setPaperMessage('已交卷，等待联网出分');
+    }
+  }, []);
+
+  const setCloudScope = useCallback(
+    async (patch: { grade?: number; volume?: number }) => {
+      const next = await api.patchMe(patch);
+      await applyScope(next);
+      showToast(
+        `已切到 ${next.grade} 年级${next.volume === 2 ? '下' : '上'}册`,
+      );
+      void refreshPaper(false);
+    },
+    [refreshPaper, showToast],
+  );
+
+  // 路由带着卷号进来时（含从旧通知/回看入口进），本机有缓存就直接用。
+  useEffect(() => {
+    if (screen?.type !== 'paper') return;
+    const code = screen.code;
+    if (paperRef.current?.paper.code === code) return;
+    void loadPaper(code).then((found) => {
+      if (found) setPaper(found);
+      else void refreshPaper(false);
+    });
+  }, [refreshPaper, screen]);
+
   const tasks = useMemo(() => getTasksForDate(today), [today]);
   const countdown = useMemo(() => examCountdown(today), [today]);
   // 服务端为唯一统计口径；cloudStats 是最近一次成功同步的缓存，
@@ -707,6 +1061,15 @@ export function LearningProvider({ children }: { children: ReactNode }) {
     logoutCloud,
     syncNow,
     uploadPendingErrors,
+    caps,
+    paper,
+    paperStatus,
+    paperMessage,
+    paperBusy,
+    refreshPaper,
+    savePaperDraft,
+    submitPaper,
+    setCloudScope,
   };
 
   return <LearningContext.Provider value={value}>{children}</LearningContext.Provider>;

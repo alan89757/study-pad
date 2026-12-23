@@ -1,5 +1,14 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
+import type {
+  PaperAnswerDraft,
+  PaperGrade,
+  PaperMeta,
+  PaperQuestionType,
+  PaperQuestionView,
+  StoredAnswer,
+} from '../types';
+
 /**
  * 后端接口客户端。
  *
@@ -164,6 +173,140 @@ function withStatus(message: string, status: number, issues?: ApiError['issues']
   return error;
 }
 
+// ---------------------------------------------------------------- 题库契约
+//
+// 服务端的 JSON 是宽松形状（可能缺字段），这里统一做一次收敛再交给界面，
+// 免得某个字段变成 undefined 之后在渲染处崩掉——内置题那批数据是 TS 字面量，
+// 从来没有这种不确定性，云端数据有。
+
+export interface SubjectEntry {
+  code: string;
+  label: string;
+  enabled: boolean;
+}
+
+export interface PaperDrawRequest {
+  course: string;
+  grade: number;
+  volume: number;
+  unit?: string;
+  limit?: number;
+  excludeDays?: number;
+  minQuestions?: number;
+  redraw?: boolean;
+  mix?: Record<string, number>;
+}
+
+export interface PaperSubmitRequest {
+  submissionId: string;
+  answers: {
+    code: string;
+    answer?: PaperAnswerDraft | null;
+    self?: { passed: boolean } | null;
+  }[];
+}
+
+export interface PaperResponse {
+  paper: PaperMeta;
+  view: string;
+  items: PaperQuestionView[];
+  reused?: boolean;
+}
+
+/**
+ * App 侧显式钉死的题型配比。
+ * 服务端默认已经是 multi:0，但那是「默认值」而不是「承诺」——
+ * 后端哪天把多选加进默认配比，App 会静默收到判不了的题（多选在
+ * QuestionFlow 里只有一个 answerIndex）。写在这里等于把「本期不做多选」
+ * 记进请求本身。
+ */
+export const PAPER_MIX: Record<PaperQuestionType, number> = {
+  single: 0.45,
+  judge: 0.25,
+  fill: 0.2,
+  essay: 0.1,
+  multi: 0,
+};
+
+function asString(value: unknown, fallback = ''): string {
+  return typeof value === 'string' ? value : fallback;
+}
+
+function asNumber(value: unknown, fallback = 0): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function toPaperMeta(raw: unknown): PaperMeta {
+  const row = (raw ?? {}) as Record<string, unknown>;
+  return {
+    code: asString(row.code),
+    course: asString(row.course, 'math'),
+    grade: asNumber(row.grade, 4),
+    volume: asNumber(row.volume, 1),
+    unit: asString(row.unit),
+    questionCount: asNumber(row.questionCount),
+    status: asString(row.status, 'active'),
+    drawnDate: asString(row.drawnDate),
+  };
+}
+
+function toPaperQuestion(raw: unknown): PaperQuestionView {
+  const row = (raw ?? {}) as Record<string, unknown>;
+  const options = Array.isArray(row.options)
+    ? (row.options as unknown[]).map((item) => {
+        const option = (item ?? {}) as Record<string, unknown>;
+        return { key: asString(option.key), text: asString(option.text) };
+      })
+    : null;
+  return {
+    code: asString(row.code),
+    type: (asString(row.type, 'single') as PaperQuestionType) ?? 'single',
+    stem: asString(row.stem),
+    options,
+    material: typeof row.material === 'string' ? row.material : null,
+    unit: asString(row.unit),
+    knowledge: asString(row.knowledge),
+    sortOrder: asNumber(row.sortOrder),
+  };
+}
+
+function mapPaperResponse(data: Record<string, unknown>): PaperResponse {
+  const items = Array.isArray(data.items) ? data.items : [];
+  return {
+    paper: toPaperMeta(data.paper),
+    view: asString(data.view, 'answer'),
+    items: items.map(toPaperQuestion),
+    reused: typeof data.reused === 'boolean' ? data.reused : undefined,
+  };
+}
+
+function mapSubmitResponse(data: Record<string, unknown>): PaperGrade {
+  const results = Array.isArray(data.results) ? data.results : [];
+  return {
+    submissionId: asString(data.submissionId),
+    reused: Boolean(data.reused),
+    correct: asNumber(data.correct),
+    total: asNumber(data.total),
+    skipped: asNumber(data.skipped),
+    gradedDate: asString(data.gradedDate),
+    results: results.map((raw) => {
+      const row = (raw ?? {}) as Record<string, unknown>;
+      return {
+        code: asString(row.code),
+        type: asString(row.type, 'single') as PaperQuestionType,
+        given: (row.given as PaperAnswerDraft) ?? null,
+        self: typeof row.self === 'boolean' ? row.self : null,
+        gradable: Boolean(row.gradable),
+        correct: Boolean(row.correct),
+        answer: (row.answer as StoredAnswer) ?? null,
+        answerRaw: typeof row.answerRaw === 'string' ? row.answerRaw : null,
+        explanation: typeof row.explanation === 'string' ? row.explanation : null,
+      };
+    }),
+  };
+}
+
 // ---------------------------------------------------------------- 业务调用
 
 export const api = {
@@ -222,6 +365,64 @@ export const api = {
     const href = (data as { url?: string }).url;
     return href ? current.baseUrl + href : null;
   },
+
+  // ------------------------------------------------------------ 题库 / 抽卷
+
+  subjects: async (): Promise<SubjectEntry[]> => {
+    const { data } = await request('/subjects');
+    const items = (data as { items?: unknown[] }).items ?? [];
+    return items.map((raw) => {
+      const item = raw as { code?: string; label?: string; enabled?: boolean };
+      return {
+        code: String(item.code ?? ''),
+        label: String(item.label ?? item.code ?? ''),
+        enabled: Boolean(item.enabled),
+      };
+    });
+  },
+
+  me: async (): Promise<{ id: number; username: string; grade: number; volume: number }> => {
+    const { data } = await request('/auth/me');
+    const row = data as {
+      id?: number;
+      username?: string;
+      grade?: number;
+      volume?: number;
+    };
+    return {
+      id: Number(row.id ?? 0),
+      username: String(row.username ?? ''),
+      // 后端 NOT NULL DEFAULT 4 / 1，缺字段时退回同一默认值。
+      grade: Number(row.grade ?? 4),
+      volume: Number(row.volume ?? 1),
+    };
+  },
+
+  /** 家长页改教材册次；服务端只接受 grade / volume 两个字段。 */
+  patchMe: async (patch: { grade?: number; volume?: number }) => {
+    const { data } = await request('/auth/me', { method: 'PATCH', body: patch });
+    const row = data as { grade?: number; volume?: number };
+    return { grade: Number(row.grade ?? 4), volume: Number(row.volume ?? 1) };
+  },
+
+  /**
+   * 抽今日一卷。同一天同一作用域服务端幂等（reused:true 返回同一张卷），
+   * 所以进 tab 就调用是安全的。响应是答题视图，不含答案与解析。
+   */
+  drawPaper: (input: PaperDrawRequest) =>
+    request('/papers/draw', { method: 'POST', body: input }).then(mapPaperResponse),
+
+  paper: (code: string, view: 'answer' | 'manage' = 'answer') =>
+    request(`/papers/${encodeURIComponent(code)}?view=${view}`).then(
+      mapPaperResponse,
+    ),
+
+  /** 交卷：服务端判分。返回逐题对错 + 正确答案 + 解析（答案此刻才下发）。 */
+  submitPaper: (code: string, body: PaperSubmitRequest) =>
+    request(`/papers/${encodeURIComponent(code)}/submit`, {
+      method: 'POST',
+      body,
+    }).then(mapSubmitResponse),
 };
 
 export { CONFIG_KEY };

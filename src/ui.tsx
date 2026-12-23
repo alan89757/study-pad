@@ -197,26 +197,60 @@ export function SecondaryButton({
   icon,
   style,
   compact = false,
+  disabled = false,
 }: {
   label: string;
   onPress: () => void;
   icon?: IconName;
   style?: StyleProp<ViewStyle>;
   compact?: boolean;
+  disabled?: boolean;
 }) {
   return (
     <Pressable
       onPress={onPress}
+      disabled={disabled}
       accessibilityRole="button"
       style={({ pressed }) => [
         styles.secondaryButton,
         compact && styles.primaryButtonCompact,
-        pressed && styles.pressed,
+        disabled && styles.disabled,
+        pressed && !disabled && styles.pressed,
         style,
       ]}
     >
       {icon ? <Icon name={icon} size={compact ? 16 : 19} color={colors.green} /> : null}
       <Text style={[styles.secondaryButtonText, compact && styles.primaryButtonTextCompact]}>{label}</Text>
+    </Pressable>
+  );
+}
+
+/** 可锁定的小筛选块（错题本的科目筛选、家长页的册次选择都用它）。 */
+export function FilterChip({
+  label,
+  active,
+  onPress,
+  disabled = false,
+}: {
+  label: string;
+  active: boolean;
+  onPress: () => void;
+  disabled?: boolean;
+}) {
+  return (
+    <Pressable
+      onPress={onPress}
+      disabled={disabled}
+      accessibilityRole="button"
+      accessibilityState={{ selected: active, disabled }}
+      style={({ pressed }) => [
+        styles.filterChip,
+        active && styles.filterChipActive,
+        disabled && styles.disabled,
+        pressed && !disabled && styles.pressed,
+      ]}
+    >
+      <Text style={[styles.filterChipText, active && styles.filterChipTextActive]}>{label}</Text>
     </Pressable>
   );
 }
@@ -263,7 +297,15 @@ export function Pill({
 
 export function SubjectPill({ subject }: { subject: DaySubject | 'mixed' }) {
   const tone: Tone =
-    subject === 'chinese' ? 'orange' : subject === 'english' ? 'blue' : subject === 'review' ? 'purple' : 'green';
+    subject === 'chinese'
+      ? 'orange'
+      : subject === 'english'
+        ? 'blue'
+        : subject === 'math'
+          ? 'teal'
+          : subject === 'review'
+            ? 'purple'
+            : 'green';
   return <Pill label={subjectLabel(subject)} tone={tone} />;
 }
 
@@ -533,6 +575,17 @@ const styles = StyleSheet.create({
     alignSelf: 'flex-start',
   },
   pillText: { fontSize: 12, fontWeight: '800' },
+  filterChip: {
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 999,
+    backgroundColor: '#F2EEE6',
+    borderWidth: 1.5,
+    borderColor: colors.line,
+  },
+  filterChipActive: { backgroundColor: colors.greenSoft, borderColor: colors.green },
+  filterChipText: { fontSize: 13, fontWeight: '800', color: colors.inkSoft },
+  filterChipTextActive: { color: colors.green },
   progressTrack: { backgroundColor: '#EEE7DB', overflow: 'hidden', width: '100%' },
   iconBubble: { alignItems: 'center', justifyContent: 'center' },
   emptyCard: { alignItems: 'center', paddingVertical: 28, paddingHorizontal: 22 },

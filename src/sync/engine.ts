@@ -12,7 +12,7 @@ import {
   snapshotPayload,
   type Op,
 } from './outbox';
-import type { AppState, ErrorItem, Session } from '../types';
+import type { AppState, ErrorItem, PaperGrade, Session } from '../types';
 
 /**
  * 同步引擎：把 outbox 按顺序重放到云端。
@@ -182,7 +182,38 @@ async function applyOp(op: Op) {
       return;
     case 'photo':
       return uploadPhoto(op);
+    case 'paperSubmit': {
+      const grade = await api.submitPaper(op.paperCode, op.payload);
+      // 判分结果只在这里"广播"，语义（落练习记录、回填错题、写缓存）留在 store，
+      // 免得同步层反向依赖学习状态的具体结构。
+      for (const listener of paperListeners) {
+        try {
+          listener(op.paperCode, grade);
+        } catch (error) {
+          console.warn('paper grade listener failed', error);
+        }
+      }
+      return grade;
+    }
   }
+}
+
+/**
+ * 交卷结果的订阅（store 用它把成绩落到本机卷缓存、写练习记录、回填错题本）。
+ * 离线交卷时这条回调会在网络恢复、队列重放成功的那一刻触发，
+ * 所以界面必须能在"人已经离开数学页"之后仍然收到结果。
+ */
+const paperListeners = new Set<
+  (paperCode: string, grade: PaperGrade) => void
+>();
+
+export function onPaperGrade(
+  listener: (paperCode: string, grade: PaperGrade) => void,
+) {
+  paperListeners.add(listener);
+  return () => {
+    paperListeners.delete(listener);
+  };
 }
 
 async function putSnapshot() {

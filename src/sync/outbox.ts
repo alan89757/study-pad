@@ -1,6 +1,16 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
-import type { ErrorCause, FlowQuestion, Reward, Session } from '../types';
+import { JUDGE_OPTIONS, indexOfLetter } from '../papers/logic';
+import type {
+  ErrorCause,
+  FlowQuestion,
+  PaperAnswerDraft,
+  PaperQuestionView,
+  PaperResult,
+  Reward,
+  Session,
+  Subject,
+} from '../types';
 
 /**
  * 待同步队列（outbox）。
@@ -26,13 +36,28 @@ export type Op =
   | { kind: 'review'; errorId: string; payload: ReviewPayload }
   | { kind: 'photo'; errorId: string; uri: string }
   | { kind: 'redeem'; payload: RedeemPayload }
+  /**
+   * 云端题库交卷（数学）。整卷一次提交，服务端一张卷只存一份成绩，
+   * 所以同一张卷在队列里只保留最后一次作答——孩子改完再交，要判的是最后那版。
+   */
+  | { kind: 'paperSubmit'; paperCode: string; payload: PaperSubmitPayload }
   /** 首次登录：把本机已有的明细整包补传 */
   | { kind: 'bootstrap' };
+
+export interface PaperSubmitPayload {
+  /** 客户端生成的提交号，服务端按 (卷, 提交号) 保证重放返回同一份成绩。 */
+  submissionId: string;
+  answers: {
+    code: string;
+    answer?: PaperAnswerDraft | null;
+    self?: { passed: boolean } | null;
+  }[];
+}
 
 export interface ErrorCreatePayload {
   id: string;
   kind: 'photo' | 'question';
-  subject: 'chinese' | 'english';
+  subject: Subject;
   unit: string;
   sourceLabel: string;
   cause?: ErrorCause;
@@ -46,7 +71,9 @@ export interface ErrorCreatePayload {
   explanation?: string;
   context?: string;
   audioScript?: string;
-  skill?: 'reading' | 'listening';
+  skill?: 'reading' | 'listening' | 'practice';
+  /** 云端题库的业务编号（math_4_1_0001）；内置题不上行该字段。 */
+  questionCode?: string;
 }
 
 export interface ReviewPayload {
@@ -232,6 +259,17 @@ export function merge(list: Op[], op: Op): Op[] {
     return result;
   }
 
+  if (op.kind === 'paperSubmit') {
+    // 一张卷一份成绩：队列里同一张卷只留最后一次作答，位置放队尾。
+    for (let i = result.length - 1; i >= 0; i -= 1) {
+      const item = result[i];
+      if (item.kind === 'paperSubmit' && item.paperCode === op.paperCode)
+        result.splice(i, 1);
+    }
+    result.push(op);
+    return result;
+  }
+
   if (op.kind === 'bootstrap') {
     if (!result.some((item) => item.kind === 'bootstrap')) result.unshift(op);
     return result;
@@ -264,6 +302,64 @@ export function errorCreatePayload(
     audioScript: question.audioScript,
     skill: question.skill,
   };
+}
+
+/**
+ * 云端题库做错的一道题 → 错题本载荷。
+ *
+ * 判分在服务端，但交卷响应此刻已经把正确答案与解析送回来了，
+ * 所以错题行照样带 answerIndex / acceptable 落库：错题本的重做、
+ * 「连对 2 次算掌握」、`review:<id>` 幂等发分这条既有链路一行都不用改。
+ * 答案此刻已不构成抄答案——孩子已经答完并看到了这道题的解析。
+ *
+ * 返回 null 的情况：多选题与「答案：略」的题。前者库里 answer_index 是单值，
+ * 装了就是「永远做不对的错题」；后者没有可比对的答案。宁缺毋滥。
+ */
+export function paperErrorPayload(
+  result: PaperResult,
+  question: PaperQuestionView,
+  meta: { subject: Subject; sourceLabel: string; unit?: string; createdAt?: string },
+): ErrorCreatePayload | null {
+  const base = {
+    id: `q:${result.code}`,
+    kind: 'question' as const,
+    subject: meta.subject,
+    unit: (meta.unit || question.unit || '').slice(0, 32),
+    sourceLabel: meta.sourceLabel.slice(0, 80),
+    cause: '待分析' as const,
+    createdAt: meta.createdAt,
+    questionCode: result.code,
+    skill: 'practice' as const,
+    prompt: question.stem.slice(0, 4000),
+    // 服务端的 explanation 上限是 4000，而题库列是 TEXT（8000）——
+    // 不截就会让这道错题整条 400，孩子看见的是"白做"。
+    explanation: (result.explanation ?? '').slice(0, 4000),
+  };
+  if (result.type === 'fill') {
+    const acceptable = (result.answer?.blanks ?? [])
+      .map((item) => (item ?? '').trim().slice(0, 1000))
+      .filter(Boolean)
+      .slice(0, 20);
+    if (acceptable.length === 0) return null;
+    return { ...base, questionKind: 'fill', acceptable };
+  }
+  if (result.type === 'judge') {
+    return {
+      ...base,
+      questionKind: 'choice',
+      options: [...JUDGE_OPTIONS],
+      answerIndex: result.answer?.correct ? 0 : 1,
+    };
+  }
+  if (result.type === 'single') {
+    const options = (question.options ?? [])
+      .map((option) => option.text.slice(0, 1000))
+      .slice(0, 10);
+    const index = indexOfLetter(question, result.answer?.letters?.[0] ?? '');
+    if (index < 0 || options.length < 2) return null;
+    return { ...base, questionKind: 'choice', options, answerIndex: index };
+  }
+  return null;
 }
 
 export function snapshotPayload(input: {

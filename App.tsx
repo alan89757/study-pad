@@ -26,6 +26,7 @@ import {
   WritingScreen,
 } from './src/screens/Learn';
 import { ChineseScreen, EnglishScreen } from './src/screens/Library';
+import { MathScreen, PaperScreen } from './src/screens/Math';
 import { ParentScreen } from './src/screens/Parent';
 import { LearningProvider, useLearning } from './src/store';
 import { colors } from './src/theme';
@@ -34,6 +35,7 @@ import { Page, Toast, TopBar, type IconName } from './src/ui';
 
 const TABS: { key: Tab; label: string; icon: IconName; outline: IconName }[] = [
   { key: 'home', label: '今天', icon: 'home', outline: 'home-outline' },
+  { key: 'math', label: '数学', icon: 'calculator', outline: 'calculator-outline' },
   { key: 'chinese', label: '语文', icon: 'book', outline: 'book-outline' },
   { key: 'english', label: '英语', icon: 'headset', outline: 'headset-outline' },
   { key: 'errors', label: '错题本', icon: 'albums', outline: 'albums-outline' },
@@ -97,6 +99,8 @@ function ScreenView({ screen }: { screen: Screen }) {
       const micro = findMicro(screen.id);
       return micro ? <MicroScreen task={micro} /> : <NotFoundScreen />;
     }
+    case 'paper':
+      return <PaperScreen code={screen.code} />;
     case 'deepReading':
       return <DeepReadingScreen />;
     case 'weeklyQuiz':
@@ -121,6 +125,8 @@ function TabView({ tab }: { tab: Tab }) {
   switch (tab) {
     case 'home':
       return <HomeScreen />;
+    case 'math':
+      return <MathScreen />;
     case 'chinese':
       return <ChineseScreen />;
     case 'english':

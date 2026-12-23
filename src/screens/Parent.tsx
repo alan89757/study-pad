@@ -7,6 +7,7 @@ import { colors, toneMap } from '../theme';
 import type { PlanTask } from '../types';
 import {
   Card,
+  FilterChip,
   Icon,
   IconBubble,
   Page,
@@ -146,15 +147,18 @@ function CloudSyncCard() {
               {error ? <Text style={styles.cloudError}>{error}</Text> : null}
             </View>
           ) : (
-            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
-              <SecondaryButton label="立即同步" icon="refresh" compact onPress={() => void syncNow()} />
-              <SecondaryButton
-                label="重新上传全部"
-                icon="cloud-upload-outline"
-                compact
-                onPress={() => void uploadPendingErrors()}
-              />
-              <SecondaryButton label="退出登录" icon="log-out-outline" compact onPress={() => void logoutCloud()} />
+            <View style={{ gap: 12, marginTop: 10 }}>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                <SecondaryButton label="立即同步" icon="refresh" compact onPress={() => void syncNow()} />
+                <SecondaryButton
+                  label="重新上传全部"
+                  icon="cloud-upload-outline"
+                  compact
+                  onPress={() => void uploadPendingErrors()}
+                />
+                <SecondaryButton label="退出登录" icon="log-out-outline" compact onPress={() => void logoutCloud()} />
+              </View>
+              <MathBankPicker />
             </View>
           )}
 
@@ -164,6 +168,104 @@ function CloudSyncCard() {
         </View>
       ) : null}
     </Card>
+  );
+}
+
+/**
+ * 教材册次 + 数学卷重抽。
+ *
+ * 放在家长页而不是数学页：册次是家长的决定（改一次影响之后每天抽的卷），
+ * 重抽会把当天那张卷作废，孩子能点到就会拿它当「换个简单卷」的出口。
+ * 值存在服务端的 users 表里（PATCH /auth/me），换设备登录同一个账号就跟着走。
+ */
+function MathBankPicker() {
+  const { caps, setCloudScope, refreshPaper, paperBusy, paper } = useLearning();
+  const [busy, setBusy] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+
+  const pick = async (patch: { grade?: number; volume?: number }) => {
+    setBusy(true);
+    setMessage(null);
+    try {
+      await setCloudScope(patch);
+    } catch (error) {
+      setMessage((error as Error).message || '保存失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <View style={styles.bankBox}>
+      <Text style={styles.settingTitle}>数学题库作用域</Text>
+      <Text style={styles.settingSub}>
+        抽卷按这里的年级册次取题，与电脑端网页的「当前册次」是同一个值。
+      </Text>
+      <View style={styles.filterRow}>
+        {[1, 2, 3, 4, 5, 6].map((grade) => (
+          <FilterChip
+            key={grade}
+            label={`${['一', '二', '三', '四', '五', '六'][grade - 1]}年级`}
+            active={caps.scope.grade === grade}
+            disabled={busy}
+            onPress={() => void pick({ grade })}
+          />
+        ))}
+      </View>
+      <View style={styles.filterRow}>
+        <FilterChip
+          label="上册"
+          active={caps.scope.volume === 1}
+          disabled={busy}
+          onPress={() => void pick({ volume: 1 })}
+        />
+        <FilterChip
+          label="下册"
+          active={caps.scope.volume === 2}
+          disabled={busy}
+          onPress={() => void pick({ volume: 2 })}
+        />
+      </View>
+      {!caps.serverSupportsMath ? (
+        <Text style={styles.cloudNote}>
+          {caps.checkedAt
+            ? '这台服务端没有启用数学题库，数学页会显示空态。'
+            : '还没有成功探测过服务端题库，进一次「数学」页即可。'}
+        </Text>
+      ) : (
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 2 }}>
+          <SecondaryButton
+            label={
+              confirming
+                ? '确认作废并重抽'
+                : paper?.grade
+                  ? '重新抽今日数学卷'
+                  : '重新取今日数学卷'
+            }
+            icon="shuffle-outline"
+            compact
+            disabled={paperBusy}
+            onPress={() => {
+              if (!confirming) {
+                setConfirming(true);
+                return;
+              }
+              setConfirming(false);
+              void refreshPaper(true);
+            }}
+          />
+          {confirming ? (
+            <Text style={styles.cloudNote}>
+              {paper?.grade
+                ? '今天的卷子已判分，重抽会把它作废（成绩记录仍保留）。'
+                : '会作废今天这张卷，换一张新的。'}
+            </Text>
+          ) : null}
+        </View>
+      )}
+      {message ? <Text style={styles.cloudError}>{message}</Text> : null}
+    </View>
   );
 }
 
@@ -491,6 +593,13 @@ const styles = StyleSheet.create({
     color: colors.ink,
   },
   cloudNote: { fontSize: 12, color: colors.muted, lineHeight: 19, marginTop: 8 },
+  bankBox: {
+    gap: 8,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: colors.line,
+  },
+  filterRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   cloudError: { fontSize: 13, color: '#D9534F', fontWeight: '700', marginTop: 6 },
   settingTitle: { fontSize: 15, fontWeight: '800', color: colors.ink },
   settingSub: { fontSize: 12, color: colors.muted, lineHeight: 18, marginTop: 3 },

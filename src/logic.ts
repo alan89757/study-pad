@@ -636,6 +636,7 @@ export function isSpeakingOwnedBy(id: string): boolean {
 export function subjectLabel(subject: Subject | 'review' | 'mixed'): string {
   if (subject === 'chinese') return '语文';
   if (subject === 'english') return '英语';
+  if (subject === 'math') return '数学';
   if (subject === 'review') return '复习';
   return '综合';
 }

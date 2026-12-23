@@ -13,7 +13,7 @@ import { checkFill, dailyErrorLimit, dueErrorQueue } from '../logic';
 import { PlayButton } from '../learn';
 import { CloudPhoto } from '../sync/CloudPhoto';
 import { useLearning } from '../store';
-import { colors, toneMap } from '../theme';
+import { colors, toneMap, type Tone } from '../theme';
 import type { ErrorCause, ErrorItem, PhotoDraft, QuestionError, Subject } from '../types';
 import {
   Card,
@@ -56,6 +56,13 @@ function causeTone(cause: ErrorCause) {
   if (cause === '粗心') return 'blue' as const;
   if (cause === '没做完') return 'purple' as const;
   return 'neutral' as const;
+}
+
+/** 科目 → 图标与配色。数学是云端题库带进来的第三个科目。 */
+function errorIcon(subject: Subject): { icon: IconName; tone: Tone } {
+  if (subject === 'chinese') return { icon: 'book-outline', tone: 'orange' };
+  if (subject === 'math') return { icon: 'calculator-outline', tone: 'teal' };
+  return { icon: 'headset-outline', tone: 'blue' };
 }
 
 export function ErrorBookScreen() {
@@ -120,7 +127,8 @@ export function ErrorBookScreen() {
         <View style={styles.filterRow}>
           <FilterChip label="语文" active={subject === 'chinese'} onPress={() => setSubject('chinese')} />
           <FilterChip label="英语" active={subject === 'english'} onPress={() => setSubject('english')} />
-          <FilterChip label="两科" active={subject === 'all'} onPress={() => setSubject('all')} />
+          <FilterChip label="数学" active={subject === 'math'} onPress={() => setSubject('math')} />
+          <FilterChip label="全部" active={subject === 'all'} onPress={() => setSubject('all')} />
         </View>
       </View>
 
@@ -162,8 +170,8 @@ export function ErrorBookScreen() {
                   />
                 ) : (
                   <IconBubble
-                    name={error.subject === 'chinese' ? 'book-outline' : 'headset-outline'}
-                    tone={error.subject === 'chinese' ? 'orange' : 'blue'}
+                    name={errorIcon(error.subject).icon}
+                    tone={errorIcon(error.subject).tone}
                     size={48}
                   />
                 )}
@@ -255,7 +263,7 @@ function ErrorReviewBody({
     onAnswered?.(correct);
   };
 
-  const subjectTone = error.subject === 'chinese' ? 'orange' : 'blue';
+  const subjectTone = errorIcon(error.subject).tone;
 
   return (
     <Card style={{ gap: 12 }}>
@@ -263,8 +271,14 @@ function ErrorReviewBody({
         <SubjectPill subject={error.subject} />
         {error.kind === 'question' ? (
           <Pill
-            label={error.skill === 'reading' ? '阅读' : '听力'}
-            tone={error.subject === 'chinese' ? 'orange' : 'blue'}
+            label={
+              error.skill === 'practice'
+                ? '练习'
+                : error.skill === 'reading'
+                  ? '阅读'
+                  : '听力'
+            }
+            tone={subjectTone}
           />
         ) : (
           <Pill label="旧卷照片" tone="yellow" icon="camera-outline" />
