@@ -40,9 +40,12 @@ function CloudSyncCard() {
     logoutCloud,
     syncNow,
     uploadPendingErrors,
+    serverUrl,
+    updateServerUrl,
   } = useLearning();
   const [open, setOpen] = useState(false);
   const [baseUrl, setBaseUrl] = useState('');
+  const [urlDraft, setUrlDraft] = useState<string | null>(null);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
@@ -148,6 +151,38 @@ function CloudSyncCard() {
             </View>
           ) : (
             <View style={{ gap: 12, marginTop: 10 }}>
+              {/* 地址要能在已登录时改：家里 IP 变了（DHCP 重新分配）或日后切 https 域名，
+                  不该逼着家长退出登录——退出会清空本机待同步队列以外的状态。 */}
+              <View style={{ gap: 6 }}>
+                <Text style={styles.settingSub}>服务地址</Text>
+                <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
+                  <TextInput
+                    value={urlDraft ?? serverUrl}
+                    onChangeText={setUrlDraft}
+                    placeholder={defaultUrl() || 'http://IP:3001/api'}
+                    placeholderTextColor={colors.muted}
+                    autoCapitalize="none"
+                    keyboardType="url"
+                    style={[styles.cloudInput, { flex: 1, marginTop: 0 }]}
+                  />
+                  <SecondaryButton
+                    label="保存"
+                    icon="checkmark"
+                    compact
+                    disabled={!urlDraft || urlDraft.trim() === serverUrl}
+                    onPress={() =>
+                      void (async () => {
+                        try {
+                          await updateServerUrl(urlDraft ?? serverUrl);
+                          setUrlDraft(null);
+                        } catch (cause) {
+                          setError((cause as Error).message || '保存失败');
+                        }
+                      })()
+                    }
+                  />
+                </View>
+              </View>
               <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
                 <SecondaryButton label="立即同步" icon="refresh" compact onPress={() => void syncNow()} />
                 <SecondaryButton

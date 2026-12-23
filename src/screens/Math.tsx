@@ -114,7 +114,10 @@ export function MathScreen() {
         <EmptyState
           icon="wifi-outline"
           title="今天还没有拿到卷子"
-          description="这台平板现在连不上服务端，联网后再进来就好。"
+          description={
+            paperMessage ??
+            '这台平板现在连不上服务端，联网后再进来就好。'
+          }
           actionLabel="重试"
           onAction={() => void refreshPaper(false)}
         />

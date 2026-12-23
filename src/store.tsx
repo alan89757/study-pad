@@ -57,7 +57,6 @@ import {
 } from './papers/logic';
 import {
   findLatestPaper,
-  findTodayPaper,
   loadPaper,
   paperTitle,
   savePaper,
@@ -185,6 +184,9 @@ export interface LearningContextValue {
   logoutCloud: () => Promise<void>;
   syncNow: () => Promise<void>;
   uploadPendingErrors: () => Promise<void>;
+  /** 当前生效的服务地址（本地配置优先于构建常量）。 */
+  serverUrl: string;
+  updateServerUrl: (url: string) => Promise<void>;
   /** 服务端能力探测（subjects / 账号册次），数学 tab 的显示判据。 */
   caps: ServerCaps;
   /** 当前缓存的卷（题面 + 作答草稿 + 判分结果）。 */
@@ -275,6 +277,7 @@ export function LearningProvider({ children }: { children: ReactNode }) {
   // -------------------------------------------------------------- 云端同步
   const [sync, setSync] = useState<SyncStatus>(getSyncStatus);
   const [cloudUser, setCloudUser] = useState<string | null>(null);
+  const [serverUrl, setServerUrlState] = useState('');
   const [cloudStats, setCloudStats] = useState<{
     stats: Stats;
     badges: Badge[];
@@ -292,6 +295,7 @@ export function LearningProvider({ children }: { children: ReactNode }) {
     let alive = true;
     (async () => {
       const config = await loadApiConfig();
+      if (config.baseUrl) setServerUrlState(config.baseUrl);
       await loadOutbox();
       bindLocalState({
         getState: () => stateRef.current,
@@ -412,6 +416,7 @@ export function LearningProvider({ children }: { children: ReactNode }) {
         JSON.stringify({ state: stateRef.current, errors: errorsRef.current }),
       ).catch(() => undefined);
       await setServerUrl(clean);
+      setServerUrlState(clean);
       const session = await loginApi(username, password);
       setCloudUser(session.user.username);
       await enqueue({ kind: 'bootstrap' });
@@ -429,6 +434,24 @@ export function LearningProvider({ children }: { children: ReactNode }) {
       // 顺手把「这台服务端有没有数学题库」探出来，数学页首屏就不用等。
       void refreshCapabilities().catch(() => undefined);
       showToast('云端已连接');
+    },
+    [showToast],
+  );
+
+  /**
+   * 已登录状态下改服务地址。
+   * 不做「先退出再重登」的强制流程：地址是环境信息，账号是身份信息，
+   * 换 IP / 从明文切 https 域名都不该把孩子攒的学习记录清掉。
+   */
+  const updateServerUrl = useCallback(
+    async (url: string) => {
+      const clean = url.trim().replace(/\/$/, '');
+      if (!clean) throw new Error('请填写服务地址');
+      const saved = await setServerUrl(clean);
+      setServerUrlState(saved);
+      await runSync();
+      void refreshCapabilities().catch(() => undefined);
+      showToast('服务地址已更新');
     },
     [showToast],
   );
@@ -740,6 +763,8 @@ export function LearningProvider({ children }: { children: ReactNode }) {
   const [paperBusy, setPaperBusy] = useState(false);
   const capsRef = useRef(caps);
   const paperRef = useRef<StoredPaper | null>(null);
+  /** 作用域 → 上一次成功抽卷的时间，用来给切页抖动做节流。 */
+  const paperFetchedAt = useRef<Record<string, number>>({});
   capsRef.current = caps;
   paperRef.current = paper;
 
@@ -762,6 +787,7 @@ export function LearningProvider({ children }: { children: ReactNode }) {
     setPaperBusy(true);
     setPaperMessage(null);
     let next = capsRef.current;
+    let probeError: string | null = null;
     try {
       next = await refreshCapabilities();
     } catch (error) {
@@ -772,7 +798,26 @@ export function LearningProvider({ children }: { children: ReactNode }) {
         setPaperBusy(false);
         return;
       }
-      // 探测本身失败（多半是网络）就沿用上次结论，不把"没连上"说成"不支持"。
+      probeError = status === 0 ? '连不上服务端，稍后再试' : (error as Error).message;
+    }
+    if (probeError) {
+      // 探测本身没成功时**不能**说成「服务端未开启数学题库」——
+      // 那是完全不同的两件事（实测踩过：地址失效时界面谎报服务端不支持）。
+      const fallback = await findLatestPaper({
+        course: 'math',
+        grade: next.scope.grade,
+        volume: next.scope.volume,
+      });
+      if (fallback) {
+        setPaper(fallback);
+        setPaperStatus('stale');
+      } else {
+        setPaper(null);
+        setPaperStatus('offline');
+      }
+      setPaperMessage(probeError);
+      setPaperBusy(false);
+      return;
     }
     if (!next.serverSupportsMath) {
       setPaperStatus('unsupported');
@@ -784,14 +829,15 @@ export function LearningProvider({ children }: { children: ReactNode }) {
       grade: next.scope.grade,
       volume: next.scope.volume,
     };
-    if (!force) {
-      const today = await findTodayPaper(scope);
-      if (today) {
-        setPaper(today);
-        setPaperStatus('ready');
-        setPaperBusy(false);
-        return;
-      }
+    const scopeName = `${scope.course}-${scope.grade}-${scope.volume}`;
+    const fetchedAt = paperFetchedAt.current[scopeName] ?? 0;
+    // 60 秒内已经拿到过同作用域的卷就不重复请求（切 tab 来回点不该刷网络）。
+    // 不能只看本机缓存：家长在别处重抽过，服务端那张 active 卷已经换了号
+    // （实测踩过：缓存里是已作废的 p2，服务端 active 的是 p3）。
+    if (!force && paperRef.current && Date.now() - fetchedAt < 60_000) {
+      setPaperStatus('ready');
+      setPaperBusy(false);
+      return;
     }
     try {
       const result = await api.drawPaper({
@@ -803,6 +849,14 @@ export function LearningProvider({ children }: { children: ReactNode }) {
         redraw: force,
       });
       const existing = await loadPaper(result.paper.code);
+      if (result.items.length === 0) {
+        // 空卷一律当成失败处理：界面显示「共 0 题」比报错更难排查，
+        // 而且它只可能来自契约错位（映射漏字段）而不是服务端真给了空卷。
+        setPaper(existing ?? null);
+        setPaperStatus(existing ? 'stale' : 'failed');
+        setPaperMessage('这张卷没有取到题目，请重试');
+        return;
+      }
       const stored: StoredPaper = existing
         ? { ...existing, paper: result.paper, questions: result.items }
         : {
@@ -815,6 +869,7 @@ export function LearningProvider({ children }: { children: ReactNode }) {
             updatedAt: new Date().toISOString(),
           };
       await savePaper(stored, scope);
+      paperFetchedAt.current[scopeName] = Date.now();
       setPaper(stored);
       setPaperStatus('ready');
     } catch (error) {
@@ -1061,6 +1116,8 @@ export function LearningProvider({ children }: { children: ReactNode }) {
     logoutCloud,
     syncNow,
     uploadPendingErrors,
+    serverUrl,
+    updateServerUrl,
     caps,
     paper,
     paperStatus,

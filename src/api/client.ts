@@ -408,13 +408,18 @@ export const api = {
   /**
    * 抽今日一卷。同一天同一作用域服务端幂等（reused:true 返回同一张卷），
    * 所以进 tab 就调用是安全的。响应是答题视图，不含答案与解析。
+   *
+   * 注意 request() 返回的是 { data, etag }，映射前必须先取 data——
+   * 漏掉这一步不会报错，只会得到一张「共 0 题」的空卷（真机上踩过）。
    */
   drawPaper: (input: PaperDrawRequest) =>
-    request('/papers/draw', { method: 'POST', body: input }).then(mapPaperResponse),
+    request('/papers/draw', { method: 'POST', body: input }).then(
+      (r) => mapPaperResponse(r.data),
+    ),
 
   paper: (code: string, view: 'answer' | 'manage' = 'answer') =>
-    request(`/papers/${encodeURIComponent(code)}?view=${view}`).then(
-      mapPaperResponse,
+    request(`/papers/${encodeURIComponent(code)}?view=${view}`).then((r) =>
+      mapPaperResponse(r.data),
     ),
 
   /** 交卷：服务端判分。返回逐题对错 + 正确答案 + 解析（答案此刻才下发）。 */
@@ -422,7 +427,7 @@ export const api = {
     request(`/papers/${encodeURIComponent(code)}/submit`, {
       method: 'POST',
       body,
-    }).then(mapSubmitResponse),
+    }).then((r) => mapSubmitResponse(r.data)),
 };
 
 export { CONFIG_KEY };
